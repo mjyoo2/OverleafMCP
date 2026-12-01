@@ -7,9 +7,9 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { spawn } from 'child_process';
-import { readFile } from 'fs/promises';
+import { readFile, writeFile, access, readdir } from 'fs/promises';
 import { promisify } from 'util';
-import { exec as execCallback } from 'child_process';
+import { exec as execCallback, execFile as execFileCallback } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import os from 'os';
@@ -18,18 +18,209 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const exec = promisify(execCallback);
+const execFileP = promisify(execFileCallback);
 
-// Load projects configuration
-let projectsConfig;
-try {
-  const configPath = path.join(__dirname, 'projects.json');
-  const configData = await readFile(configPath, 'utf-8');
-  projectsConfig = JSON.parse(configData);
-} catch (error) {
-  console.error('Error loading projects.json:', error.message);
-  console.error('Please create projects.json from projects.example.json');
+// Strip the Overleaf git token from any string that may leak into errors/output
+const maskToken = (s) =>
+  String(s ?? '').replace(/https:\/\/git:[^@\s]+@/g, 'https://git:***@');
+
+// Pure parser for LaTeX sectioning commands. Brace-balanced so titles with
+// nested macros (e.g. \section{Use of \emph{X}}) are captured correctly.
+// Handles \part, \chapter, \section, \subsection, \subsubsection plus their
+// starred variants and optional [short]{long} short-title form.
+function parseSections(content) {
+  const sections = [];
+  const openerRegex = /\\(subsubsection|subsection|section|chapter|part)\*?(?:\[[^\]]*\])?\{/g;
+  let m;
+  while ((m = openerRegex.exec(content)) !== null) {
+    const startIdx = m.index;
+    let depth = 1;
+    let i = openerRegex.lastIndex;
+    while (i < content.length && depth > 0) {
+      const ch = content[i];
+      if (ch === '\\') { i += 2; continue; } // skip escaped char
+      if (ch === '{') depth++;
+      else if (ch === '}' && --depth === 0) break;
+      i++;
+    }
+    if (depth !== 0) continue; // unclosed brace, skip
+    sections.push({
+      title: content.slice(openerRegex.lastIndex, i),
+      type: m[1],
+      index: startIdx,
+    });
+    openerRegex.lastIndex = i + 1;
+  }
+  return sections;
+}
+
+// ---------------------------------------------------------------------------
+// Configuration loading
+//
+// Priority (first match wins):
+//   1. OVERLEAF_PROJECT_ID + (OVERLEAF_GIT_TOKEN | OVERLEAF_GIT_TOKEN_FILE)
+//      → synthesize a single-project config under the key `default`.
+//      OVERLEAF_PROJECT_NAME is optional and only sets the display name.
+//   2. OVERLEAF_PROJECTS_CONFIG=/path/to/projects.json
+//   3. <user config dir>/overleaf-mcp/projects.json
+//        - Windows: %APPDATA%/overleaf-mcp/projects.json
+//        - Other:   $XDG_CONFIG_HOME/overleaf-mcp/projects.json
+//                   (falls back to ~/.config/overleaf-mcp/projects.json)
+//   4. $CWD/projects.json
+//   5. <package dir>/projects.json   (legacy, for clone-based installs)
+//
+// All diagnostics go to stderr only — stdout is owned by the MCP stdio
+// transport and any stray write would corrupt the JSON-RPC stream.
+// ---------------------------------------------------------------------------
+
+function userConfigCandidate() {
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    return path.join(process.env.APPDATA, 'overleaf-mcp', 'projects.json');
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(xdg, 'overleaf-mcp', 'projects.json');
+}
+
+async function readEnvToken() {
+  const direct = process.env.OVERLEAF_GIT_TOKEN?.trim();
+  if (direct) return { token: direct, source: 'OVERLEAF_GIT_TOKEN' };
+  const tokenFile = process.env.OVERLEAF_GIT_TOKEN_FILE?.trim();
+  if (tokenFile) {
+    try {
+      const raw = await readFile(tokenFile, 'utf-8');
+      return { token: raw.trim(), source: `OVERLEAF_GIT_TOKEN_FILE (${tokenFile})` };
+    } catch (err) {
+      console.error(
+        `[overleaf-mcp] OVERLEAF_GIT_TOKEN_FILE="${tokenFile}" could not be read: ${err.message}`
+      );
+    }
+  }
+  return null;
+}
+
+function validateProject(project, sourceLabel) {
+  if (!project.projectId || /\s/.test(project.projectId)) {
+    console.error(
+      `[overleaf-mcp] FATAL: projectId from ${sourceLabel} is empty or contains whitespace ` +
+        `(got ${JSON.stringify(project.projectId)}). The projectId is used as a path component ` +
+        `and a Git URL — fix it before retrying.`
+    );
+    process.exit(1);
+  }
+  if (!project.gitToken || /\s/.test(project.gitToken)) {
+    console.error(
+      `[overleaf-mcp] Warning: gitToken from ${sourceLabel} is empty or has internal whitespace ` +
+        `(file-based tokens often carry a trailing newline; trying anyway)`
+    );
+  }
+}
+
+async function tryLoadFile(filePath) {
+  try {
+    const raw = await readFile(filePath, 'utf-8');
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function loadExplicitConfigOrExit(filePath, sourceLabel) {
+  let raw;
+  try {
+    raw = await readFile(filePath, 'utf-8');
+  } catch (err) {
+    console.error(`[overleaf-mcp] FATAL: ${sourceLabel}="${filePath}" could not be read: ${err.message}`);
+    process.exit(1);
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error(`[overleaf-mcp] FATAL: ${sourceLabel}="${filePath}" is not valid JSON: ${err.message}`);
+    process.exit(1);
+  }
+}
+
+function validateConfigShape(data, sourceLabel) {
+  if (!data?.projects || typeof data.projects !== 'object') {
+    console.error(
+      `[overleaf-mcp] FATAL: config from ${sourceLabel} is missing the top-level "projects" object.`
+    );
+    process.exit(1);
+  }
+  for (const [key, p] of Object.entries(data.projects)) {
+    validateProject(p, `${sourceLabel} → projects.${key}`);
+  }
+  return data;
+}
+
+async function loadProjectsConfig() {
+  // 1. Env-var single-project mode wins outright.
+  const envId = process.env.OVERLEAF_PROJECT_ID?.trim();
+  const envTok = await readEnvToken();
+  if (envId && envTok) {
+    // Note any shadowed file so the user can spot misconfiguration at a glance.
+    const shadowCandidates = [];
+    if (process.env.OVERLEAF_PROJECTS_CONFIG) {
+      shadowCandidates.push({ label: 'OVERLEAF_PROJECTS_CONFIG', path: process.env.OVERLEAF_PROJECTS_CONFIG });
+    }
+    shadowCandidates.push({ label: 'user config', path: userConfigCandidate() });
+    shadowCandidates.push({ label: 'cwd', path: path.join(process.cwd(), 'projects.json') });
+    shadowCandidates.push({ label: 'package dir', path: path.join(__dirname, 'projects.json') });
+    let shadow = null;
+    for (const c of shadowCandidates) {
+      const data = await tryLoadFile(c.path);
+      if (data) { shadow = c; break; }
+    }
+    if (shadow) {
+      console.error(
+        `[overleaf-mcp] Using env vars (OVERLEAF_PROJECT_ID + ${envTok.source}). ` +
+          `Also found projects.json at ${shadow.path} — env vars take priority.`
+      );
+    }
+    const project = {
+      name: process.env.OVERLEAF_PROJECT_NAME?.trim() || 'Overleaf Project',
+      projectId: envId,
+      gitToken: envTok.token,
+    };
+    validateProject(project, 'env vars');
+    return { projects: { default: project } };
+  }
+
+  // 2. Explicit OVERLEAF_PROJECTS_CONFIG — must be readable; no silent fallthrough.
+  if (process.env.OVERLEAF_PROJECTS_CONFIG) {
+    const p = process.env.OVERLEAF_PROJECTS_CONFIG;
+    const data = await loadExplicitConfigOrExit(p, 'OVERLEAF_PROJECTS_CONFIG');
+    return validateConfigShape(data, `OVERLEAF_PROJECTS_CONFIG (${p})`);
+  }
+
+  // 3. Implicit fallback chain — first match wins, missing files are not an error.
+  const fallbackCandidates = [
+    { label: 'user config', path: userConfigCandidate() },
+    { label: 'cwd', path: path.join(process.cwd(), 'projects.json') },
+    { label: 'package dir', path: path.join(__dirname, 'projects.json') },
+  ];
+  for (const c of fallbackCandidates) {
+    const data = await tryLoadFile(c.path);
+    if (data) return validateConfigShape(data, `${c.label} (${c.path})`);
+  }
+
+  // 4. Nothing found — print actionable help and exit.
+  console.error('[overleaf-mcp] No configuration found. Set one of:');
+  console.error('  - OVERLEAF_PROJECT_ID + OVERLEAF_GIT_TOKEN          (single-project, recommended)');
+  console.error('  - OVERLEAF_PROJECT_ID + OVERLEAF_GIT_TOKEN_FILE     (token loaded from a file)');
+  console.error('  - OVERLEAF_PROJECTS_CONFIG=/path/to/projects.json   (multi-project)');
+  console.error('  Or place projects.json at one of:');
+  const seen = new Set();
+  for (const c of fallbackCandidates) {
+    const resolved = path.resolve(c.path);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    console.error(`      ${c.path}`);
+  }
   process.exit(1);
 }
+
+const projectsConfig = await loadProjectsConfig();
 
 // Git operations helper
 class OverleafGitClient {
@@ -40,72 +231,161 @@ class OverleafGitClient {
     this.gitUrl = `https://git.overleaf.com/${projectId}`;
   }
 
+  // Resolve a caller-supplied path under the repo root, refusing traversal
+  resolveSafePath(filePath) {
+    const repoRoot = path.resolve(this.repoPath);
+    const fullPath = path.resolve(repoRoot, filePath);
+    if (fullPath !== repoRoot && !fullPath.startsWith(repoRoot + path.sep)) {
+      throw new Error(`filePath "${filePath}" escapes the project directory`);
+    }
+    return fullPath;
+  }
+
   async cloneOrPull() {
     try {
-      // Check if repo exists
-      await exec(`test -d "${this.repoPath}/.git"`);
-      // Pull latest changes
-      const { stdout } = await exec(`cd "${this.repoPath}" && git pull`, {
-        env: { ...process.env, GIT_ASKPASS: 'echo', GIT_PASSWORD: this.gitToken }
-      });
+      await access(path.join(this.repoPath, '.git'));
+      // .git folder exists, just pull
+      const { stdout } = await exec(
+        `cd "${this.repoPath}" && git pull`,
+        { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }
+      );
       return stdout;
     } catch {
-      // Clone repo - Overleaf requires format: https://git:TOKEN@git.overleaf.com/PROJECT_ID
+      // Not cloned yet, do initial clone
       const { stdout } = await exec(
-        `git clone https://git:${this.gitToken}@git.overleaf.com/${this.projectId} "${this.repoPath}"`
+        `git clone https://git:${this.gitToken}@git.overleaf.com/${this.projectId} "${this.repoPath}"`,
+        { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }
       );
+      // Set a local committer identity so `git commit` works even when global config is absent
+      await execFileP('git', ['-C', this.repoPath, 'config', 'user.email', 'mcp@overleaf-mcp.local']);
+      await execFileP('git', ['-C', this.repoPath, 'config', 'user.name', 'Overleaf MCP']);
       return stdout;
     }
   }
 
   async listFiles(extension = '.tex') {
     await this.cloneOrPull();
-    const { stdout } = await exec(
-      `find "${this.repoPath}" -name "*${extension}" -type f`
-    );
-    return stdout
-      .split('\n')
-      .filter(f => f)
-      .map(f => f.replace(this.repoPath + '/', ''));
+    // Recursive walk
+    const results = [];
+    const walk = async (dir) => {
+      const entries = await readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory() && entry.name !== '.git') {
+          await walk(fullPath);
+        } else if (entry.isFile() && (!extension || entry.name.endsWith(extension))) {
+          results.push(path.relative(this.repoPath, fullPath));
+        }
+      }
+    };
+    await walk(this.repoPath);
+    return results;
   }
 
   async readFile(filePath) {
     await this.cloneOrPull();
-    const fullPath = path.join(this.repoPath, filePath);
+    const fullPath = this.resolveSafePath(filePath);
     return await readFile(fullPath, 'utf-8');
   }
 
   async getSections(filePath) {
     const content = await this.readFile(filePath);
-    const sections = [];
-    const sectionRegex = /\\(?:section|subsection|subsubsection)\{([^}]+)\}/g;
-    let match;
-    
-    while ((match = sectionRegex.exec(content)) !== null) {
-      sections.push({
-        title: match[1],
-        type: match[0].split('{')[0].replace('\\', ''),
-        index: match.index
-      });
-    }
-    
-    return sections;
+    return parseSections(content);
   }
 
   async getSectionContent(filePath, sectionTitle) {
+    // Single read + pure parse so the content and section indices come from the
+    // same snapshot (no second pull mid-call).
     const content = await this.readFile(filePath);
-    const sections = await this.getSections(filePath);
-    
+    const sections = parseSections(content);
+
     const targetSection = sections.find(s => s.title === sectionTitle);
     if (!targetSection) {
       throw new Error(`Section "${sectionTitle}" not found`);
     }
-    
+
     const nextSection = sections.find(s => s.index > targetSection.index);
     const startIdx = targetSection.index;
     const endIdx = nextSection ? nextSection.index : content.length;
-    
+
     return content.substring(startIdx, endIdx);
+  }
+
+  async writeSection(filePath, sectionTitle, newContent, commitMessage) {
+    try {
+      await this.cloneOrPull();
+    } catch (err) {
+      if (err.message.includes('CONFLICT')) {
+        throw new Error(`Merge conflict while pulling. Resolve the conflict in Overleaf, then retry.`);
+      }
+      throw err;
+    }
+    const fullPath = this.resolveSafePath(filePath);
+    const fileContent = await readFile(fullPath, 'utf-8');
+    // Parse from the same snapshot we are about to splice into — avoids a
+    // TOCTOU race where a second pull would shift section offsets.
+    const sections = parseSections(fileContent);
+
+    const target = sections.find(s => s.title === sectionTitle);
+    if (!target) {
+      throw new Error(`Section "${sectionTitle}" not found`);
+    }
+
+    // Find where the next same-or-higher level section starts, or end of document
+    const sectionLevels = { part: -1, chapter: 0, section: 1, subsection: 2, subsubsection: 3 };
+    const targetLevel = sectionLevels[target.type] ?? 99;
+    const next = sections.find(s => s.index > target.index && (sectionLevels[s.type] ?? 99) <= targetLevel);
+    const endMarker = fileContent.lastIndexOf('\\end{document}');
+    const endIdx = next ? next.index : (endMarker === -1 ? fileContent.length : endMarker);
+
+    const updated =
+      fileContent.slice(0, target.index) +
+      newContent.trimEnd() + '\n\n' +
+      fileContent.slice(endIdx);
+
+    await writeFile(fullPath, updated, 'utf-8');
+    try {
+      const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      await execFileP('git', ['-C', this.repoPath, 'add', '--', filePath], { env });
+      await execFileP('git', ['-C', this.repoPath, 'commit', '-m', commitMessage], { env });
+      const { stdout } = await execFileP('git', ['-C', this.repoPath, 'push'], { env });
+      return stdout;
+    } catch (err) {
+      if (err.message.includes('non-fast-forward') || err.message.includes('rejected')) {
+        throw new Error(`Push rejected, remote has new changes. Retry to pull and re-apply your write.`);
+      }
+      throw err;
+    }
+  }
+
+  async writeFile(filePath, content, commitMessage) {
+    try {
+      // Pull before writing to avoid conflicts with remote changes
+      await this.cloneOrPull();
+    } catch (err) {
+      if (err.message.includes('CONFLICT')) {
+        throw new Error(
+          `Merge conflict while pulling. Resolve the conflict in Overleaf, then retry.`
+        );
+      }
+      throw err;
+    }
+    const fullPath = this.resolveSafePath(filePath);
+    await writeFile(fullPath, content, 'utf-8');
+    try {
+      const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      await execFileP('git', ['-C', this.repoPath, 'add', '--', filePath], { env });
+      await execFileP('git', ['-C', this.repoPath, 'commit', '-m', commitMessage], { env });
+      const { stdout } = await execFileP('git', ['-C', this.repoPath, 'push'], { env });
+      return stdout;
+    } catch (err) {
+      if (err.message.includes('non-fast-forward') || err.message.includes('rejected')) {
+        throw new Error(
+          `Push rejected, remote has new changes. Retry to pull and re-apply your write.`
+        );
+      }
+      throw err;
+    }
   }
 }
 
@@ -231,6 +511,62 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           },
         },
       },
+      {
+        name: 'write_file',
+        description: 'Write content to a file in an Overleaf project and push to Overleaf',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            filePath: {
+              type: 'string',
+              description: 'Path to the file',
+            },
+            content: {
+              type: 'string',
+              description: 'Full file content to write',
+            },
+            commitMessage: {
+              type: 'string',
+              description: 'Git commit message',
+            },
+            projectName: {
+              type: 'string',
+              description: 'Project identifier (optional)',
+            },
+          },
+          required: ['filePath', 'content', 'commitMessage'],
+        },
+      },
+      {
+        name: 'write_section',
+        description: 'Replace a single section in a LaTeX file and push to Overleaf. Safer than write_file for targeted edits — only the named section is replaced, leaving the rest of the file untouched.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            filePath: {
+              type: 'string',
+              description: 'Path to the LaTeX file',
+            },
+            sectionTitle: {
+              type: 'string',
+              description: 'Title of the section to replace (must match exactly)',
+            },
+            newContent: {
+              type: 'string',
+              description: 'Full replacement content for the section, including the section heading',
+            },
+            commitMessage: {
+              type: 'string',
+              description: 'Git commit message',
+            },
+            projectName: {
+              type: 'string',
+              description: 'Project identifier (optional)',
+            },
+          },
+          required: ['filePath', 'sectionTitle', 'newContent', 'commitMessage'],
+        },
+      },
     ],
   };
 });
@@ -317,11 +653,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           || files.find(f => f.includes('main.tex'))
           || files[0];
         let sections = [];
-        
+
         if (mainFile) {
           sections = await client.getSections(mainFile);
         }
-        
+
         return {
           content: [
             {
@@ -337,6 +673,37 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         };
       }
 
+      case 'write_file': {
+        const client = getProject(args.projectName);
+        const result = await client.writeFile(args.filePath, args.content, args.commitMessage);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: result || 'File written and pushed successfully.',
+            },
+          ],
+        };
+      }
+
+      case 'write_section': {
+        const client = getProject(args.projectName);
+        const result = await client.writeSection(
+          args.filePath,
+          args.sectionTitle,
+          args.newContent,
+          args.commitMessage
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: result || 'Section written and pushed successfully.',
+            },
+          ],
+        };
+      }
+
       default:
         throw new Error(`Unknown tool: ${name}`);
     }
@@ -345,7 +712,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       content: [
         {
           type: 'text',
-          text: `Error: ${error.message}`,
+          text: `Error: ${maskToken(error.message)}`,
         },
       ],
       isError: true,

@@ -1,73 +1,237 @@
 # Overleaf MCP Server
 
-An MCP (Model Context Protocol) server that provides access to Overleaf projects via Git integration. This allows Claude and other MCP clients to read LaTeX files, analyze document structure, and extract content from Overleaf projects.
+An MCP (Model Context Protocol) server that provides access to Overleaf projects via Git integration. This allows Claude and other MCP clients to read LaTeX files, analyze document structure, extract content, and write files from and to Overleaf projects.
 
 ## Features
 
-- 📄 **File Management**: List and read files from Overleaf projects
+- 📄 **File Management**: List, read, and write files from and to Overleaf projects
 - 📋 **Document Structure**: Parse LaTeX sections and subsections
 - 🔍 **Content Extraction**: Extract specific sections by title
 - 📊 **Project Summary**: Get overview of project status and structure
 - 🏗️ **Multi-Project Support**: Manage multiple Overleaf projects
 
-## Installation
+## Quick Start (recommended)
 
-1. Clone this repository
-2. Install dependencies:
-   ```bash
-   npm install
-   ```
+No clone, no `npm install`. Add this block to your Claude Desktop config and restart Claude Desktop.
 
-3. Set up your projects configuration:
-   ```bash
-   cp projects.example.json projects.json
-   ```
+**Config file location**
 
-4. Edit `projects.json` with your Overleaf credentials:
-   ```json
-   {
-     "projects": {
-       "default": {
-         "name": "My Paper",
-         "projectId": "YOUR_OVERLEAF_PROJECT_ID",
-         "gitToken": "YOUR_OVERLEAF_GIT_TOKEN"
-       }
-     }
-   }
-   ```
+| OS      | Path |
+|---------|------|
+| Windows | `%APPDATA%\Claude\claude_desktop_config.json` |
+| macOS   | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| Linux   | `~/.config/claude/claude_desktop_config.json` |
+
+**macOS / Linux**
+
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "npx",
+      "args": ["-y", "@mjyoo2/overleaf-mcp"],
+      "env": {
+        "OVERLEAF_PROJECT_ID": "YOUR_OVERLEAF_PROJECT_ID",
+        "OVERLEAF_GIT_TOKEN": "YOUR_OVERLEAF_GIT_TOKEN"
+      }
+    }
+  }
+}
+```
+
+**Windows** — Claude Desktop on Windows needs `cmd /c` to find `npx`:
+
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "cmd",
+      "args": ["/c", "npx", "-y", "@mjyoo2/overleaf-mcp"],
+      "env": {
+        "OVERLEAF_PROJECT_ID": "YOUR_OVERLEAF_PROJECT_ID",
+        "OVERLEAF_GIT_TOKEN": "YOUR_OVERLEAF_GIT_TOKEN"
+      }
+    }
+  }
+}
+```
+
+Restart Claude Desktop. The `overleaf` tools should appear in the 🔧 menu.
+
+## Multi-Project Setup
+
+The env-var Quick Start only handles a single project. For multiple projects, drop a `projects.json` file into the user config directory and skip the `env` block in your Claude Desktop config.
+
+**File location**
+
+| OS              | Path |
+|-----------------|------|
+| Windows         | `%APPDATA%\overleaf-mcp\projects.json` |
+| macOS / Linux   | `~/.config/overleaf-mcp/projects.json` (or `$XDG_CONFIG_HOME/overleaf-mcp/projects.json` if set) |
+
+**File contents**
+
+```json
+{
+  "projects": {
+    "default": {
+      "name": "Main Paper",
+      "projectId": "...",
+      "gitToken": "olp_..."
+    },
+    "thesis": {
+      "name": "PhD Thesis",
+      "projectId": "...",
+      "gitToken": "olp_..."
+    }
+  }
+}
+```
+
+**Claude Desktop config** — same as Quick Start but no `env` block:
+
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "cmd",
+      "args": ["/c", "npx", "-y", "@mjyoo2/overleaf-mcp"]
+    }
+  }
+}
+```
+
+(Drop `cmd /c` on macOS / Linux.)
+
+Reference a specific project in tool calls with `projectName`:
+
+```
+Use read_file with filePath: "main.tex", projectName: "thesis"
+```
+
+If `projectName` is omitted, the `default` entry is used. To put `projects.json` somewhere other than the standard location, point `OVERLEAF_PROJECTS_CONFIG=/absolute/path/projects.json` at it from the `env` block.
 
 ## Getting Overleaf Credentials
 
-1. **Git Token**: 
-   - Go to Overleaf Account Settings → Git Integration
-   - Click "Create Token"
+1. **Project ID** — open your Overleaf project; the ID is in the URL: `https://www.overleaf.com/project/[PROJECT_ID]`
+2. **Git Token** — Overleaf → Account Settings → Git Integration → "Create Token"
 
-2. **Project ID**: 
-   - Open your Overleaf project
-   - Find it in the URL: `https://www.overleaf.com/project/[PROJECT_ID]`
+## Configuration Reference
 
-## Claude Desktop Setup
+The server picks the **first** matching configuration source:
 
-Add to your Claude Desktop configuration file:
+1. **Env vars (single project)** — `OVERLEAF_PROJECT_ID` + `OVERLEAF_GIT_TOKEN`. Optional: `OVERLEAF_PROJECT_NAME` for the display name.
+2. **Token from a file** — set `OVERLEAF_PROJECT_ID` together with `OVERLEAF_GIT_TOKEN_FILE=/path/to/token.txt` (instead of `OVERLEAF_GIT_TOKEN`). Useful when you don't want the token in the Claude Desktop JSON. The file is read once at startup and any trailing whitespace/newline is trimmed.
+3. **Multi-project file** — `OVERLEAF_PROJECTS_CONFIG=/absolute/path/projects.json`.
+4. **User config dir** — `projects.json` in:
+   - Windows: `%APPDATA%\overleaf-mcp\projects.json`
+   - macOS / Linux: `$XDG_CONFIG_HOME/overleaf-mcp/projects.json` (defaults to `~/.config/overleaf-mcp/projects.json`)
+5. **Working directory** — `./projects.json`
+6. **Package directory** — `projects.json` next to the server script (legacy, for clone-based installs).
 
-**Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-**macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-**Linux**: `~/.config/claude/claude_desktop_config.json`
+When env vars are set and a file is also present, env vars win and a notice is logged to stderr so the shadowing is visible.
+
+### `projects.json` schema (multi-project)
+
+```json
+{
+  "projects": {
+    "default": {
+      "name": "Main Paper",
+      "projectId": "...",
+      "gitToken": "olp_..."
+    },
+    "paper2": {
+      "name": "Second Paper",
+      "projectId": "...",
+      "gitToken": "olp_..."
+    }
+  }
+}
+```
+
+Then specify the project in tool calls: `projectName: "paper2"`.
+
+## Local Development
+
+If you want to hack on the server, test changes before publishing, or use it without the npm package being available, you have three local-install options.
+
+### Option 1 — Run the cloned script directly
+
+```bash
+git clone https://github.com/mjyoo2/OverleafMCP.git
+cd OverleafMCP
+npm install
+```
+
+Then point Claude Desktop at the script and pass credentials via env vars (the same loader path the npm package uses):
 
 ```json
 {
   "mcpServers": {
     "overleaf": {
       "command": "node",
-      "args": [
-        "/path/to/OverleafMCP/overleaf-mcp-server.js"
-      ]
+      "args": ["/absolute/path/to/OverleafMCP/overleaf-mcp-server.js"],
+      "env": {
+        "OVERLEAF_PROJECT_ID": "...",
+        "OVERLEAF_GIT_TOKEN": "olp_..."
+      }
     }
   }
 }
 ```
 
-Restart Claude Desktop after configuration.
+On Windows, `args` should use `"C:\\Users\\you\\OverleafMCP\\overleaf-mcp-server.js"`.
+
+If you'd rather use a multi-project file:
+
+```bash
+cp projects.example.json projects.json   # then edit it
+```
+
+`projects.json` next to the script is the lowest-priority fallback, so this still works without env vars.
+
+### Option 2 — Test the packed npm artifact locally
+
+Validates almost the same code path users hit through the public registry, useful before pushing a release:
+
+```bash
+npm pack
+# → mjyoo2-overleaf-mcp-<version>.tgz
+```
+
+Point Claude Desktop at the tarball. Note the explicit `--package=` and bin name — `npx -y <tarball-path>` does **not** work in npm 10+ (the path is mis-detected as an executable):
+
+```json
+{
+  "mcpServers": {
+    "overleaf": {
+      "command": "cmd",
+      "args": [
+        "/c", "npx", "-y",
+        "--package=C:\\absolute\\path\\to\\mjyoo2-overleaf-mcp-<version>.tgz",
+        "overleaf-mcp"
+      ],
+      "env": {
+        "OVERLEAF_PROJECT_ID": "...",
+        "OVERLEAF_GIT_TOKEN": "olp_..."
+      }
+    }
+  }
+}
+```
+
+On macOS / Linux drop the `cmd /c` wrapper: `"command": "npx", "args": ["-y", "--package=/abs/path/to/...tgz", "overleaf-mcp"]`.
+
+### Option 3 — Smoke-test the MCP protocol from the shell
+
+No Claude Desktop required:
+
+```bash
+OVERLEAF_PROJECT_ID=... OVERLEAF_GIT_TOKEN=... node overleaf-mcp-server.js
+```
+
+You should see `Overleaf MCP server running on stdio` on stderr. The process stays open waiting for JSON-RPC on stdin; Ctrl+C to exit.
 
 ## Available Tools
 
@@ -99,6 +263,21 @@ Get content of a specific section.
 Get a comprehensive project status summary.
 - `projectName`: Project identifier (optional)
 
+### `write_file`
+Write the full content of a file to the project.
+- `filePath`: Path to the file (required)
+- `content`: Content to write to the file (required)
+- `commitMessage`: Commit message (required)
+- `projectName`: Project identifier (optional)
+
+### `write_section`
+Write the content of a specific section to the project.
+- `filePath`: Path to the file (required)
+- `sectionTitle`: Title of the section (required)
+- `newContent`: Replacement content for the section, including the section heading (required)
+- `commitMessage`: Commit message (required)
+- `projectName`: Project identifier (optional)
+
 ## Usage Examples
 
 ```
@@ -116,51 +295,20 @@ Use get_section_content with filePath: "main.tex" and sectionTitle: "Introductio
 
 # List all sections in a file
 Use get_sections with filePath: "main.tex"
-```
 
-## Multi-Project Usage
+# Write the full content of a file to the project
+Use write_file with filePath: "main.tex", content: "...", commitMessage: "..."
 
-To work with multiple projects, add them to `projects.json`:
-
-```json
-{
-  "projects": {
-    "default": {
-      "name": "Main Paper",
-      "projectId": "project-id-1",
-      "gitToken": "token-1"
-    },
-    "paper2": {
-      "name": "Second Paper", 
-      "projectId": "project-id-2",
-      "gitToken": "token-2"
-    }
-  }
-}
-```
-
-Then specify the project in tool calls:
-```
-Use get_section_content with projectName: "paper2", filePath: "main.tex", sectionTitle: "Methods"
-```
-
-## File Structure
-
-```
-OverleafMCP/
-├── overleaf-mcp-server.js    # Main MCP server
-├── overleaf-git-client.js    # Git client library
-├── projects.json             # Your project configuration (gitignored)
-├── projects.example.json     # Example configuration
-├── package.json              # Dependencies
-└── README.md                 # This file
+# Write the content of a specific section to the project
+Use write_section with filePath: "main.tex", sectionTitle: "Introduction", newContent: "\\section{Introduction}\n...", commitMessage: "..."
 ```
 
 ## Security Notes
 
-- `projects.json` is gitignored to protect your credentials
-- Never commit real project IDs or Git tokens
-- Use the provided `projects.example.json` as a template
+- The Overleaf Git token grants full read/write access to your project — treat it like a password.
+- Prefer `OVERLEAF_GIT_TOKEN_FILE` over inlining the token in the Claude Desktop JSON if your config file is backed up or synced.
+- `projects.json` is `.gitignore`d in this repo. Never commit real project IDs or Git tokens.
+- File paths supplied through MCP tool calls are restricted to the cloned project directory; `..` traversal and absolute paths are rejected.
 
 ## License
 
