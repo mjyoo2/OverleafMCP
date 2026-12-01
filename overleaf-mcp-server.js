@@ -647,8 +647,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       case 'status_summary': {
         const client = getProject(args.projectName);
+        const projectConfig = projectsConfig.projects[args.projectName || 'default'];
         const files = await client.listFiles();
-        const mainFile = files.find(f => f.includes('main.tex')) || files[0];
+        // Compare with forward slashes so "sub/paper.tex" also matches on Windows.
+        const configuredMain = projectConfig?.mainFile?.replace(/\\/g, '/');
+        const matchedMain = configuredMain && files.find(f => f.split(path.sep).join('/') === configuredMain);
+        const mainFile = matchedMain
+          || files.find(f => f.includes('main.tex'))
+          || files[0];
+        const warning = configuredMain && !matchedMain
+          ? `Configured mainFile "${projectConfig.mainFile}" not found in the project; fell back to "${mainFile}"`
+          : undefined;
         let sections = [];
 
         if (mainFile) {
@@ -664,6 +673,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 mainFile,
                 totalSections: sections.length,
                 files: files.slice(0, 10),
+                warning,
               }, null, 2),
             },
           ],
