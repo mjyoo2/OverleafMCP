@@ -109,6 +109,8 @@ Reference a specific project in tool calls with `projectName`:
 Use read_file with filePath: "main.tex", projectName: "thesis"
 ```
 
+`status_summary` treats the first file whose name contains `main.tex` as the main file. If your entry point is named differently, add an optional `"mainFile": "AnonymousSubmission.tex"` (path relative to the project root) to that project's entry. If the file doesn't exist in the project, the summary falls back to the default pick and includes a `warning`.
+
 If `projectName` is omitted, the `default` entry is used. To put `projects.json` somewhere other than the standard location, point `OVERLEAF_PROJECTS_CONFIG=/absolute/path/projects.json` at it from the `env` block.
 
 ## Getting Overleaf Credentials
