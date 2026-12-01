@@ -263,6 +263,13 @@ Get content of a specific section.
 Get a comprehensive project status summary.
 - `projectName`: Project identifier (optional)
 
+### `compile_project`
+Compile the project with `latexmk -pdf` and report errors, warnings, undefined references and citations, overfull/underfull box counts, and the page count. Builds a scratch copy in the OS temp directory, so the project itself and its git history are not touched. The result includes `success`, `latexmkError` (latexmk's stderr tail when it exits non-zero, otherwise `null`), `pdfPath` (the local path of the built PDF), and the parsed report. Each call builds in a new directory under the OS temp directory (`overleaf-build-<projectId>-*`); these are not deleted automatically, so the PDF stays available after the call returns.
+- `mainFile`: main `.tex` file (optional; auto-detected as the file containing `\documentclass`, preferring `main.tex`)
+- `projectName`: Project identifier (optional)
+
+Requires `latexmk` and a TeX distribution on `PATH` (MiKTeX or TeX Live). Compilation times out after 180 seconds. If the TeX distribution asks to install a missing package in a dialog, the build waits for that answer; enabling automatic package installation avoids this.
+
 ### `write_file`
 Write the full content of a file to the project.
 - `filePath`: Path to the file (required)

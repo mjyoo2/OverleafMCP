@@ -7,7 +7,8 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { spawn } from 'child_process';
-import { readFile, writeFile, access, readdir } from 'fs/promises';
+import { readFile, writeFile, access, readdir, cp, mkdtemp } from 'fs/promises';
+import { parseLatexLog } from './latex-log.js';
 import { promisify } from 'util';
 import { exec as execCallback, execFile as execFileCallback } from 'child_process';
 import path from 'path';
@@ -265,7 +266,11 @@ class OverleafGitClient {
 
   async listFiles(extension = '.tex') {
     await this.cloneOrPull();
-    // Recursive walk
+    return this.scanFiles(extension);
+  }
+
+  // Recursive walk of the local clone; does not pull (callers pull once).
+  async scanFiles(extension = '.tex') {
     const results = [];
     const walk = async (dir) => {
       const entries = await readdir(dir, { withFileTypes: true });
@@ -356,6 +361,98 @@ class OverleafGitClient {
       }
       throw err;
     }
+  }
+
+  // Pick the main .tex file. Only uncommented \documentclass counts, so
+  // commented-out or standalone figure/subfile documents are not chosen.
+  // Preference: main.tex, then the only top-level candidate. Anything
+  // ambiguous throws so the caller passes mainFile explicitly.
+  async detectMainFile() {
+    const texFiles = await this.scanFiles('.tex');
+    const candidates = [];
+    for (const f of texFiles) {
+      const text = await readFile(path.join(this.repoPath, f), 'utf-8');
+      // Drop LaTeX comments (unescaped % to end of line) before matching.
+      const uncommented = text.replace(/(^|[^\\])%.*$/gm, '$1');
+      if (/\\documentclass\b/.test(uncommented)) candidates.push(f);
+    }
+    if (candidates.length === 0) {
+      throw new Error('No main .tex file found (no uncommented \\documentclass). Pass mainFile explicitly.');
+    }
+    const named = candidates.find(f => path.basename(f) === 'main.tex');
+    if (named) return named;
+    const topLevel = candidates.filter(f => path.dirname(f) === '.');
+    if (topLevel.length === 1) return topLevel[0];
+    if (candidates.length === 1) return candidates[0];
+    throw new Error(
+      `Could not pick a main file; candidates: ${candidates.join(', ')}. Pass mainFile explicitly.`
+    );
+  }
+
+  // Compile with latexmk. Runs in a scratch copy of the project so LaTeX
+  // build artifacts (.aux, .log, .pdf) never end up in the git clone.
+  async compile(mainFile) {
+    await this.cloneOrPull();
+    const mainRel = mainFile || (await this.detectMainFile());
+    // Reuse the traversal check; throws if mainRel escapes the project.
+    const safeMain = this.resolveSafePath(mainRel);
+    const relFromRoot = path.relative(path.resolve(this.repoPath), safeMain);
+
+    // A fresh directory per call, so concurrent compiles cannot clobber each other.
+    const buildDir = await mkdtemp(path.join(os.tmpdir(), `overleaf-build-${this.projectId}-`));
+    await cp(this.repoPath, buildDir, {
+      recursive: true,
+      filter: (src) => path.basename(src) !== '.git',
+    });
+
+    const mainPath = path.join(buildDir, relFromRoot);
+    const mainDir = path.dirname(mainPath);
+    const mainName = path.basename(mainPath);
+    const jobName = mainName.replace(/\.tex$/, '');
+
+    let runError = null;
+    try {
+      await execFileP(
+        'latexmk',
+        ['-pdf', '-interaction=nonstopmode', '-file-line-error', mainName],
+        { cwd: mainDir, timeout: 180000, maxBuffer: 16 * 1024 * 1024 }
+      );
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        throw new Error('latexmk not found on PATH. Install a TeX distribution (MiKTeX or TeX Live) and restart the MCP client.');
+      }
+      if (err.killed) {
+        throw new Error('Compilation timed out after 180 seconds.');
+      }
+      // Non-zero exit means LaTeX reported errors; the log below explains them.
+      runError = err;
+    }
+
+    // Non-zero latexmk exit is reported in the result even when the log parses
+    // clean (e.g. a failed bibtex/biber run leaves no "!" lines behind).
+    const latexmkError = runError
+      ? maskToken(String(runError.stderr ?? '').trim().split(/\r?\n/).slice(-5).join(' | ') || runError.message)
+      : null;
+
+    let logText;
+    try {
+      logText = await readFile(path.join(mainDir, `${jobName}.log`), 'utf-8');
+    } catch {
+      const detail = latexmkError ? ` latexmk exited with an error: ${latexmkError}` : '';
+      throw new Error(`latexmk produced no log for ${relFromRoot}.${detail}`);
+    }
+
+    const pdfPath = path.join(mainDir, `${jobName}.pdf`);
+    const hasPdf = await access(pdfPath).then(() => true, () => false);
+    const parsed = parseLatexLog(logText);
+
+    return {
+      mainFile: relFromRoot.split(path.sep).join('/'),
+      success: hasPdf && parsed.errors.length === 0 && latexmkError === null,
+      latexmkError,
+      pdfPath: hasPdf ? pdfPath : null,
+      ...parsed,
+    };
   }
 
   async writeFile(filePath, content, commitMessage) {
@@ -504,6 +601,23 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: 'object',
           properties: {
+            projectName: {
+              type: 'string',
+              description: 'Project identifier (optional)',
+            },
+          },
+        },
+      },
+      {
+        name: 'compile_project',
+        description: 'Compile an Overleaf project with latexmk (pdflatex) and report errors, warnings, undefined references/citations, overfull/underfull box counts and the page count. Builds a scratch copy, so the project itself is not changed. Returns the local path of the built PDF.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            mainFile: {
+              type: 'string',
+              description: 'Main .tex file (optional; auto-detected as the file containing \\documentclass, preferring main.tex)',
+            },
             projectName: {
               type: 'string',
               description: 'Project identifier (optional)',
@@ -665,6 +779,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
                 totalSections: sections.length,
                 files: files.slice(0, 10),
               }, null, 2),
+            },
+          ],
+        };
+      }
+
+      case 'compile_project': {
+        const client = getProject(args.projectName);
+        const result = await client.compile(args.mainFile);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(result, null, 2),
             },
           ],
         };
